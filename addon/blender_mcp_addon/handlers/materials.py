@@ -13,6 +13,7 @@ from ..utils import (
     serialize_material,
 )
 from ..validation import (
+    BlenderError,
     ValidationError,
     require_param,
     validate_color,
@@ -691,6 +692,199 @@ class MaterialHandlersMixin:
             # Clean up temp world
             if "__preview_world__" in bpy.data.worlds:
                 bpy.data.worlds.remove(bpy.data.worlds["__preview_world__"])
+
+
+    # =====================================================================
+    # material_add_surface_effect
+    # =====================================================================
+
+    # Canonical effect names — match the JSON filenames on disk exactly
+    # (case and spacing). Edge Wear is Cycles-only (uses Bevel shader node).
+    _SURFACE_EFFECTS = [
+        "Dirt in Crevices",
+        "Dust",
+        "Edge Wear",
+        "Grime Streaks",
+        "Rust",
+        "Scratches",
+        "Wetness",
+    ]
+
+    @staticmethod
+    def _resolve_surface_effects_module():
+        """Find the loaded Surface Effects addon module, or None."""
+        import sys
+
+        for name, mod in list(sys.modules.items()):
+            if mod is None:
+                continue
+            if not (name.endswith(".surface_effects") or name == "surface_effects"):
+                continue
+            if hasattr(mod, "import_node_group") and hasattr(mod, "effects_dir"):
+                return mod
+        return None
+
+    def _handle_material_add_surface_effect(self, params: dict) -> dict:
+        """Insert a Surface Effects node group into a material's shader graph.
+
+        Wraps the Surface Effects addon without relying on
+        bpy.ops.material.add_surface_effect, which hardcodes the effect
+        type (always Scratches) and reads from context.object — both
+        make it unusable for automated agent flows.
+
+        Requires the Surface Effects addon to be installed and enabled.
+        Multiple calls stack: each new effect is inserted immediately
+        before the Principled BSDF, creating a daisy-chain.
+        """
+        import os
+
+        material_name = require_param(params, "material_name", str)
+        effect_type_raw = require_param(params, "effect_type", str).strip()
+
+        # Case-insensitive match, canonicalize back to filename case.
+        canonical = next(
+            (e for e in self._SURFACE_EFFECTS if e.lower() == effect_type_raw.lower()),
+            None,
+        )
+        if canonical is None:
+            raise ValidationError(
+                f"effect_type must be one of {self._SURFACE_EFFECTS}, "
+                f"got '{effect_type_raw}'"
+            )
+        effect_type = canonical
+
+        se_mod = self._resolve_surface_effects_module()
+        if se_mod is None:
+            raise BlenderError(
+                "Surface Effects addon not loaded. Install the addon zip from "
+                "Studio156 and enable it in Edit > Preferences > Add-ons."
+            )
+
+        effect_path = os.path.join(se_mod.effects_dir, f"{effect_type}.json")
+        if not os.path.exists(effect_path):
+            raise BlenderError(
+                f"Effect JSON not found at {effect_path} — "
+                f"Surface Effects addon install may be corrupt."
+            )
+
+        mat = get_material_or_error(material_name)
+        if not mat.use_nodes:
+            mat.use_nodes = True
+
+        ntree = mat.node_tree
+        bsdf = next(
+            (n for n in ntree.nodes if n.type == "BSDF_PRINCIPLED"), None
+        )
+        if bsdf is None:
+            raise BlenderError(
+                f"Material '{material_name}' has no Principled BSDF node. "
+                f"Surface Effects requires one to insert the effect into."
+            )
+        output = next(
+            (n for n in ntree.nodes if n.type == "OUTPUT_MATERIAL"), None
+        )
+        if output is None:
+            raise BlenderError(
+                f"Material '{material_name}' has no Material Output node."
+            )
+
+        # Import the node-group datablock via the addon's helper. This
+        # creates a new ShaderNodeTree in bpy.data.node_groups and tags
+        # it with surface_effects_addon=True.
+        group = se_mod.import_node_group(effect_path)
+
+        # Create the group-node instance at the BSDF's current location,
+        # then shift BSDF + output right by 300 to make room. Previous
+        # effect nodes keep their positions, which produces a clean
+        # daisy-chain: earliest-added effect is leftmost.
+        gnode = ntree.nodes.new("ShaderNodeGroup")
+        gnode["surface_effects_addon"] = True
+        gnode.node_tree = group
+        gnode.name = group.name
+        gnode.location = bsdf.location.copy()
+        bsdf.location.x += 300
+        output.location.x += 300
+
+        # Texture Coordinate wiring — reuse an existing TexCoord node
+        # if there is one, otherwise create one.
+        tc = next((n for n in ntree.nodes if n.type == "TEX_COORD"), None)
+        if tc is None:
+            tc = ntree.nodes.new("ShaderNodeTexCoord")
+            tc["surface_effects_addon"] = True
+            tc.location = (gnode.location.x - 150, gnode.location.y + 300)
+        tc_source = group.get("texcoord_source")
+        if tc_source is not None and "Texture Coordinate" in gnode.inputs:
+            try:
+                ntree.links.new(
+                    tc.outputs[tc_source],
+                    gnode.inputs["Texture Coordinate"],
+                )
+            except (KeyError, IndexError):
+                pass
+
+        # Rewire BSDF inputs through the group node. Mirrors
+        # AddSurfaceEffect.execute() in the addon.
+        y_offsets = {"Metallic": -175, "Roughness": -235, "Coat": -355}
+        for target in ("Color", "Metallic", "Roughness", "Normal", "Coat"):
+            if target == "Color":
+                bsdf_input = bsdf.inputs.get("Base Color")
+            elif target == "Coat":
+                # Coat is input index 19 in Blender 4.2+; index-based
+                # lookup matches the addon's own implementation.
+                try:
+                    bsdf_input = bsdf.inputs[19]
+                except IndexError:
+                    bsdf_input = None
+            else:
+                bsdf_input = bsdf.inputs.get(target)
+            if bsdf_input is None:
+                continue
+
+            tex_input = gnode.inputs.get(f"Texture {target}")
+            out_socket = gnode.outputs.get(target)
+
+            if bsdf_input.is_linked and tex_input is not None:
+                # Preserve upstream: reroute existing source into the
+                # group's Texture-<channel> input.
+                value_socket = bsdf_input.links[0].from_socket
+                ntree.links.new(value_socket, tex_input)
+            elif target != "Normal" and tex_input is not None:
+                # Propagate the current constant through the group.
+                try:
+                    if target == "Color":
+                        tex_input.default_value = bsdf_input.default_value
+                    else:
+                        val_node = ntree.nodes.new("ShaderNodeValue")
+                        val_node["surface_effects_addon"] = True
+                        val_node.location = (
+                            gnode.location.x - 160,
+                            gnode.location.y + y_offsets.get(target, -175),
+                        )
+                        val_node.outputs[0].default_value = bsdf_input.default_value
+                        ntree.links.new(val_node.outputs[0], tex_input)
+                except (TypeError, AttributeError):
+                    pass  # type mismatch — leave input unlinked
+
+            if out_socket is not None:
+                ntree.links.new(out_socket, bsdf_input)
+
+        # Warn if Edge Wear + non-Cycles engine (Bevel node is Cycles-only).
+        warnings = []
+        engine = bpy.context.scene.render.engine
+        if effect_type == "Edge Wear" and engine != "CYCLES":
+            warnings.append(
+                f"Edge Wear uses the Bevel shader node, which is Cycles-only. "
+                f"Current engine is {engine} — effect will not render "
+                f"correctly. Switch via blender_render_set_engine."
+            )
+
+        return {
+            "material": mat.name,
+            "effect": effect_type,
+            "group_name": group.name,
+            "node_name": gnode.name,
+            "warnings": warnings,
+        }
 
 
     # ========== Measurement & Validation Handlers ==========

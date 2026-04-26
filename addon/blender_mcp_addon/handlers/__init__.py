@@ -85,6 +85,7 @@ class CommandHandlers(
         self._handlers["material_set_principled"] = self._handle_material_set_principled
         self._handlers["material_add_texture"] = self._handle_material_add_texture
         self._handlers["material_list"] = self._handle_material_list
+        self._handlers["material_add_surface_effect"] = self._handle_material_add_surface_effect
 
         # Modifier handlers
         self._handlers["modifier_add"] = self._handle_modifier_add

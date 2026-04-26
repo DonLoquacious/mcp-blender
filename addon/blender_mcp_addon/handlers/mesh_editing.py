@@ -85,8 +85,8 @@ class MeshEditingHandlersMixin:
         name = params.get("name", "Curve")
         curve_type = validate_enum(
             params.get("type", "BEZIER"),
-            ["BEZIER", "NURBS", "POLY"],
             "type",
+            ["BEZIER", "NURBS", "POLY"],
         )
         points = require_param(params, "points", list)
         cyclic = params.get("cyclic", False)
@@ -165,8 +165,8 @@ class MeshEditingHandlersMixin:
         extrude = params.get("extrude", 0)
         fill_type = validate_enum(
             params.get("fill_type", "FULL"),
-            ["FULL", "BACK", "FRONT", "HALF", "NONE"],
             "fill_type",
+            ["FULL", "BACK", "FRONT", "HALF", "NONE"],
         )
         twist_method = params.get("twist_method", "MINIMUM")
         apply_as_mesh = params.get("apply_as_mesh", True)
@@ -207,8 +207,8 @@ class MeshEditingHandlersMixin:
         edge_indices = require_param(params, "edge_indices", list)
         curve_type = validate_enum(
             params.get("curve_type", "POLY"),
-            ["BEZIER", "NURBS", "POLY"],
             "curve_type",
+            ["BEZIER", "NURBS", "POLY"],
         )
 
         obj = get_object_or_error(object_name)
@@ -311,8 +311,8 @@ class MeshEditingHandlersMixin:
         object_name = require_param(params, "object_name", str)
         mode = validate_enum(
             params.get("mode", "FACES"),
-            ["FACES", "EDGES", "VERTICES", "REGION"],
             "mode",
+            ["FACES", "EDGES", "VERTICES", "REGION"],
         )
         indices = require_param(params, "indices", list)
         offset = validate_vector3(require_param(params, "offset", list), "offset")
@@ -504,7 +504,20 @@ class MeshEditingHandlersMixin:
 
 
     def _handle_mesh_loop_cut(self, params: dict) -> dict:
-        """Add edge loops to a mesh via loop cut."""
+        """Add edge loops to a mesh via loop cut.
+
+        `bpy.ops.mesh.loopcut_slide` is a modal operator that needs a valid
+        window/screen/area/region context. When called from the addon's
+        bpy.app.timers callback (or from --background), the default context
+        doesn't include a 3D viewport, and the operator crashes Blender
+        outright. Two paths below: if we can find a VIEW_3D area we wrap
+        the call in a context override (preserves `smoothness`). Otherwise
+        we fall back to a bmesh edge-ring walk + subdivide_edges, which
+        produces the same topology without needing viewport context —
+        losing only the `smoothness` parameter.
+        """
+        import bmesh
+
         object_name = require_param(params, "object_name", str)
         edge_index = require_param(params, "edge_index", int)
         cuts = params.get("cuts", 1)
@@ -515,43 +528,111 @@ class MeshEditingHandlersMixin:
             raise ValidationError(f"Object '{object_name}' is not a mesh")
 
         mesh = obj.data
-        if edge_index >= len(mesh.edges):
+        if edge_index < 0 or edge_index >= len(mesh.edges):
             raise ValidationError(f"Edge index {edge_index} out of range (mesh has {len(mesh.edges)} edges)")
+        if cuts < 1:
+            raise ValidationError(f"cuts must be >= 1, got {cuts}")
 
-        # Use operator for loop cut - requires specific context
-        ensure_object_selected(obj)
-        bpy.context.view_layer.objects.active = obj
+        # Locate a 3D viewport context we can override into.
+        viewport_ctx = None
+        for window in bpy.context.window_manager.windows:
+            for area in window.screen.areas:
+                if area.type == "VIEW_3D":
+                    for region in area.regions:
+                        if region.type == "WINDOW":
+                            viewport_ctx = {
+                                "window": window,
+                                "screen": window.screen,
+                                "area": area,
+                                "region": region,
+                            }
+                            break
+                    if viewport_ctx:
+                        break
+            if viewport_ctx:
+                break
 
-        # Enter edit mode
-        bpy.ops.object.mode_set(mode="EDIT")
-        bpy.ops.mesh.select_all(action="DESELECT")
+        if viewport_ctx is not None:
+            ensure_object_selected(obj)
+            bpy.context.view_layer.objects.active = obj
 
-        # Use loopcut operator
-        bpy.ops.mesh.loopcut_slide(
-            MESH_OT_loopcut={
-                "number_cuts": cuts,
-                "smoothness": smoothness,
-                "falloff": "INVERSE_SQUARE",
-                "object_index": 0,
-                "edge_index": edge_index,
-            },
-            TRANSFORM_OT_edge_slide={
-                "value": 0.0,  # centered
-                "single_side": False,
-                "correct_uv": True,
-            },
+            with bpy.context.temp_override(**viewport_ctx):
+                bpy.ops.object.mode_set(mode="EDIT")
+                bpy.ops.mesh.select_all(action="DESELECT")
+                bpy.ops.mesh.loopcut_slide(
+                    MESH_OT_loopcut={
+                        "number_cuts": cuts,
+                        "smoothness": smoothness,
+                        "falloff": "INVERSE_SQUARE",
+                        "object_index": 0,
+                        "edge_index": edge_index,
+                    },
+                    TRANSFORM_OT_edge_slide={
+                        "value": 0.0,  # centered
+                        "single_side": False,
+                        "correct_uv": True,
+                    },
+                )
+                bpy.ops.object.mode_set(mode="OBJECT")
+
+            return {
+                "success": True,
+                "object": object_name,
+                "reference_edge": edge_index,
+                "cuts": cuts,
+                "total_edges": len(mesh.edges),
+                "method": "loopcut_slide",
+            }
+
+        # No viewport available — use bmesh fallback. Walks the edge ring
+        # via link_loops + two-step loop walk (which gives the parallel
+        # edge in a quad face), then subdivides. Topology matches what
+        # loopcut_slide would produce. Ignores `smoothness`.
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        bm.edges.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+
+        ref_edge = bm.edges[edge_index]
+        ring: set = {ref_edge}
+        queue: list = [ref_edge]
+        while queue:
+            e = queue.pop()
+            for loop in e.link_loops:
+                if len(loop.face.verts) != 4:
+                    continue
+                opp_edge = loop.link_loop_next.link_loop_next.edge
+                if opp_edge not in ring:
+                    ring.add(opp_edge)
+                    queue.append(opp_edge)
+
+        if len(ring) < 2:
+            bm.free()
+            raise ValidationError(
+                f"Edge {edge_index} is not part of a usable edge ring "
+                f"(found {len(ring)} edge(s); loop cut needs a quad "
+                f"topology with at least two parallel edges)."
+            )
+
+        bmesh.ops.subdivide_edges(
+            bm,
+            edges=list(ring),
+            cuts=int(cuts),
+            use_grid_fill=True,
         )
-
-        bpy.ops.object.mode_set(mode="OBJECT")
-
-        new_edge_count = len(mesh.edges)
+        bm.to_mesh(mesh)
+        bm.free()
+        mesh.update()
 
         return {
             "success": True,
             "object": object_name,
             "reference_edge": edge_index,
             "cuts": cuts,
-            "total_edges": new_edge_count,
+            "total_edges": len(mesh.edges),
+            "ring_size": len(ring),
+            "method": "bmesh_subdivide_edges",
+            "smoothness_ignored": smoothness != 0.0,
         }
 
     # ========== Selection & Query Tools ==========
@@ -563,11 +644,11 @@ class MeshEditingHandlersMixin:
         from mathutils import Vector
 
         object_name = require_param(params, "object_name", str)
-        mode = validate_enum(params.get("mode", "FACE"), ["VERT", "EDGE", "FACE"], "mode")
+        mode = validate_enum(params.get("mode", "FACE"), "mode", ["VERT", "EDGE", "FACE"])
         action = validate_enum(
             params.get("action", "SET"),
-            ["SET", "ADD", "SUBTRACT", "INVERT", "SELECT_ALL", "DESELECT_ALL"],
             "action",
+            ["SET", "ADD", "SUBTRACT", "INVERT", "SELECT_ALL", "DESELECT_ALL"],
         )
 
         obj = get_object_or_error(object_name)
@@ -630,19 +711,27 @@ class MeshEditingHandlersMixin:
         grow = int(params.get("grow", 0))
         shrink = int(params.get("shrink", 0))
 
-        candidates = set()
+        # Each specified criterion produces its own matching set. The final
+        # candidate set is the intersection across all specified criteria
+        # (AND semantics). Criteria that don't apply to the current mode
+        # (e.g. normal_direction on EDGE mode) are ignored entirely rather
+        # than contributing an empty set.
+        criterion_sets: list[set] = []
 
         if indices is not None:
+            s: set = set()
             for i in indices:
                 i = int(i)
                 if 0 <= i < len(elements):
-                    candidates.add(i)
+                    s.add(i)
+            criterion_sets.append(s)
 
-        # Position filter
+        # Position filter (all modes)
         if position_min is not None or position_max is not None:
             p_min = Vector(position_min) if position_min else Vector((-1e10, -1e10, -1e10))
             p_max = Vector(position_max) if position_max else Vector((1e10, 1e10, 1e10))
             world_matrix = obj.matrix_world
+            s = set()
             for i, elem in enumerate(elements):
                 if mode == "VERT":
                     co = world_matrix @ elem.co
@@ -651,47 +740,55 @@ class MeshEditingHandlersMixin:
                 else:
                     co = world_matrix @ elem.calc_center_median()
                 if p_min.x <= co.x <= p_max.x and p_min.y <= co.y <= p_max.y and p_min.z <= co.z <= p_max.z:
-                    candidates.add(i)
+                    s.add(i)
+            criterion_sets.append(s)
 
-        # Normal direction filter (FACE mode)
+        # Normal direction filter (FACE mode only)
         if normal_direction is not None and mode == "FACE":
             nd = Vector(normal_direction).normalized()
+            s = set()
             for i, face in enumerate(bm.faces):
                 if face.normal.dot(nd) >= normal_threshold:
-                    candidates.add(i)
+                    s.add(i)
+            criterion_sets.append(s)
 
-        # Material index filter (FACE mode)
+        # Material index filter (FACE mode only)
         if material_index is not None and mode == "FACE":
             mat_idx = int(material_index)
+            s = set()
             for i, face in enumerate(bm.faces):
                 if face.material_index == mat_idx:
-                    candidates.add(i)
+                    s.add(i)
+            criterion_sets.append(s)
 
-        # Edge angle filter (EDGE mode)
+        # Edge angle filter (EDGE mode only)
         if (edge_angle_min is not None or edge_angle_max is not None) and mode == "EDGE":
             a_min = math.radians(edge_angle_min) if edge_angle_min is not None else 0
             a_max = math.radians(edge_angle_max) if edge_angle_max is not None else math.pi
+            s = set()
             for i, edge in enumerate(bm.edges):
                 if len(edge.link_faces) == 2:
                     angle = edge.calc_face_angle()
                     if a_min <= angle <= a_max:
-                        candidates.add(i)
+                        s.add(i)
+            criterion_sets.append(s)
 
-        # Face area filter (FACE mode)
+        # Face area filter (FACE mode only)
         if (face_area_min is not None or face_area_max is not None) and mode == "FACE":
             fa_min = face_area_min if face_area_min is not None else 0
             fa_max = face_area_max if face_area_max is not None else 1e10
+            s = set()
             for i, face in enumerate(bm.faces):
                 area = face.calc_area()
                 if fa_min <= area <= fa_max:
-                    candidates.add(i)
+                    s.add(i)
+            criterion_sets.append(s)
 
-        # If no criteria specified at all, select nothing
-        if (indices is None and position_min is None and position_max is None
-                and normal_direction is None and material_index is None
-                and edge_angle_min is None and edge_angle_max is None
-                and face_area_min is None and face_area_max is None):
+        # No applicable criteria specified → select nothing.
+        if not criterion_sets:
             candidates = set()
+        else:
+            candidates = set.intersection(*criterion_sets)
 
         # Apply action
         if action == "SET":
@@ -939,7 +1036,7 @@ class MeshEditingHandlersMixin:
     def _handle_mesh_select_shortest_path(self, params: dict) -> dict:
         """Select shortest path between two mesh elements."""
         object_name = require_param(params, "object_name", str)
-        mode = validate_enum(params.get("mode", "EDGE"), ["VERT", "EDGE"], "mode")
+        mode = validate_enum(params.get("mode", "EDGE"), "mode", ["VERT", "EDGE"])
         index_a = int(require_param(params, "index_a", (int, float)))
         index_b = int(require_param(params, "index_b", (int, float)))
 
@@ -1000,7 +1097,7 @@ class MeshEditingHandlersMixin:
         import bmesh
 
         object_name = require_param(params, "object_name", str)
-        mode = validate_enum(params.get("mode", "FACE"), ["VERT", "EDGE", "FACE"], "mode")
+        mode = validate_enum(params.get("mode", "FACE"), "mode", ["VERT", "EDGE", "FACE"])
 
         obj = get_object_or_error(object_name)
         if obj.type != "MESH":
@@ -1291,7 +1388,7 @@ class MeshEditingHandlersMixin:
         import bmesh
 
         object_name = require_param(params, "object_name", str)
-        mode = validate_enum(require_param(params, "mode", str), ["VERTS", "EDGES", "FACES"], "mode")
+        mode = validate_enum(require_param(params, "mode", str), "mode", ["VERTS", "EDGES", "FACES"])
         indices = require_param(params, "indices", list)
         use_face_split = params.get("use_face_split", False)
 
@@ -1345,7 +1442,7 @@ class MeshEditingHandlersMixin:
 
         object_name = require_param(params, "object_name", str)
         vertex_indices = params.get("vertex_indices")
-        merge_type = validate_enum(params.get("merge_type", "CENTER"), ["CENTER", "FIRST", "LAST", "BY_DISTANCE"], "merge_type")
+        merge_type = validate_enum(params.get("merge_type", "CENTER"), "merge_type", ["CENTER", "FIRST", "LAST", "BY_DISTANCE"])
         distance = params.get("distance", 0.0001)
 
         obj = get_object_or_error(object_name)
@@ -1447,7 +1544,7 @@ class MeshEditingHandlersMixin:
 
         object_name = require_param(params, "object_name", str)
         edge_indices = require_param(params, "edge_indices", list)
-        fill_type = validate_enum(params.get("fill_type", "NGON"), ["NGON", "TRIANGLE_FAN", "GRID"], "fill_type")
+        fill_type = validate_enum(params.get("fill_type", "NGON"), "fill_type", ["NGON", "TRIANGLE_FAN", "GRID"])
         use_beauty = params.get("use_beauty", True)
 
         obj = get_object_or_error(object_name)
@@ -1830,7 +1927,7 @@ class MeshEditingHandlersMixin:
         import bmesh
 
         object_name = require_param(params, "object_name", str)
-        mode = validate_enum(params.get("mode", "EDGES"), ["EDGES", "FACES"], "mode")
+        mode = validate_enum(params.get("mode", "EDGES"), "mode", ["EDGES", "FACES"])
         indices = require_param(params, "indices", list)
 
         obj = get_object_or_error(object_name)
@@ -1888,8 +1985,8 @@ class MeshEditingHandlersMixin:
         reference_image = require_param(params, "reference_image", str)
         camera_angle = validate_enum(
             params.get("camera_angle", "FRONT"),
-            ["FRONT", "RIGHT", "TOP", "PERSPECTIVE"],
             "camera_angle",
+            ["FRONT", "RIGHT", "TOP", "PERSPECTIVE"],
         )
         resolution = int(params.get("resolution", 512))
 
@@ -2043,7 +2140,7 @@ class MeshEditingHandlersMixin:
         from mathutils import Vector
 
         object_name = require_param(params, "object_name", str)
-        mode = validate_enum(params.get("mode", "BBOX"), ["BBOX", "DISTANCE", "EDGE_LENGTH", "VERTEX_DISTANCE"], "mode")
+        mode = validate_enum(params.get("mode", "BBOX"), "mode", ["BBOX", "DISTANCE", "EDGE_LENGTH", "VERTEX_DISTANCE"])
 
         obj = get_object_or_error(object_name)
 
@@ -2147,7 +2244,7 @@ class MeshEditingHandlersMixin:
         from mathutils import Vector
 
         image_path = require_param(params, "image_path", str)
-        axis = validate_enum(params.get("axis", "FRONT"), ["FRONT", "BACK", "LEFT", "RIGHT", "TOP", "BOTTOM"], "axis")
+        axis = validate_enum(params.get("axis", "FRONT"), "axis", ["FRONT", "BACK", "LEFT", "RIGHT", "TOP", "BOTTOM"])
         offset = params.get("offset", -5.0)
         opacity = params.get("opacity", 0.5)
         size = params.get("size", 5.0)
@@ -2197,7 +2294,7 @@ class MeshEditingHandlersMixin:
         source_name = require_param(params, "source_object", str)
         curve_name = require_param(params, "curve_name", str)
         count = int(params.get("count", 10))
-        fit_type = validate_enum(params.get("fit_type", "FIT_CURVE"), ["FIXED_COUNT", "FIT_LENGTH", "FIT_CURVE"], "fit_type")
+        fit_type = validate_enum(params.get("fit_type", "FIT_CURVE"), "fit_type", ["FIXED_COUNT", "FIT_LENGTH", "FIT_CURVE"])
         apply = params.get("apply", False)
 
         source = get_object_or_error(source_name)
@@ -2334,14 +2431,14 @@ class MeshEditingHandlersMixin:
         vertex_indices = require_param(params, "vertex_indices", list)
         transform_type = validate_enum(
             params.get("transform_type", "TRANSLATE"),
-            ["TRANSLATE", "ROTATE", "SCALE"],
             "transform_type",
+            ["TRANSLATE", "ROTATE", "SCALE"],
         )
         value = require_param(params, "value", list)
         falloff = validate_enum(
             params.get("falloff", "SMOOTH"),
-            ["SMOOTH", "SPHERE", "ROOT", "LINEAR", "SHARP", "CONSTANT"],
             "falloff",
+            ["SMOOTH", "SPHERE", "ROOT", "LINEAR", "SHARP", "CONSTANT"],
         )
         radius = params.get("radius", 1.0)
 
@@ -2446,7 +2543,7 @@ class MeshEditingHandlersMixin:
         object_name = require_param(params, "object_name", str)
         target_name = require_param(params, "target_object", str)
         vertex_indices = params.get("vertex_indices")
-        mode = validate_enum(params.get("mode", "NEAREST_SURFACE"), ["NEAREST_SURFACE", "PROJECT", "NEAREST_VERTEX"], "mode")
+        mode = validate_enum(params.get("mode", "NEAREST_SURFACE"), "mode", ["NEAREST_SURFACE", "PROJECT", "NEAREST_VERTEX"])
         offset = params.get("offset", 0.0)
 
         obj = get_object_or_error(object_name)
@@ -2545,7 +2642,7 @@ class MeshEditingHandlersMixin:
 
         object_name = require_param(params, "object_name", str)
         vertex_indices = require_param(params, "vertex_indices", list)
-        plane = validate_enum(params.get("plane", "BEST_FIT"), ["XY", "XZ", "YZ", "NORMAL", "BEST_FIT"], "plane")
+        plane = validate_enum(params.get("plane", "BEST_FIT"), "plane", ["XY", "XZ", "YZ", "NORMAL", "BEST_FIT"])
 
         obj = get_object_or_error(object_name)
         if obj.type != "MESH":

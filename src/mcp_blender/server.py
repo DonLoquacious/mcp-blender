@@ -2,15 +2,75 @@
 
 import argparse
 import asyncio
+import base64
 import json
 import logging
+import os
+import time
 from typing import Any
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import TextContent, Tool
+from mcp.types import ImageContent, TextContent, Tool
 
 from .blender_client import BlenderClient
+
+# Images freshly produced by render handlers are attached to the
+# tool response as ImageContent so MCP clients (LM Studio, Claude Code)
+# can render them inline.
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+_IMAGE_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+_IMAGE_MAX_BYTES = 20 * 1024 * 1024
+_IMAGE_MAX_COUNT = 4
+_IMAGE_MAX_AGE_SEC = 120
+
+
+def _collect_image_paths(obj: Any, acc: list[str]) -> None:
+    """Walk a handler result and collect paths to images produced recently."""
+    if isinstance(obj, str):
+        ext = os.path.splitext(obj)[1].lower()
+        if ext in _IMAGE_EXTS and os.path.isabs(obj) and os.path.isfile(obj):
+            try:
+                st = os.stat(obj)
+            except OSError:
+                return
+            if st.st_size <= _IMAGE_MAX_BYTES and (time.time() - st.st_mtime) <= _IMAGE_MAX_AGE_SEC:
+                acc.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _collect_image_paths(v, acc)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            _collect_image_paths(v, acc)
+
+
+def _build_image_contents(result: Any) -> list[ImageContent]:
+    """Return ImageContent entries for any fresh image paths in the result."""
+    paths: list[str] = []
+    _collect_image_paths(result, paths)
+
+    seen: set[str] = set()
+    contents: list[ImageContent] = []
+    for path in paths:
+        if path in seen:
+            continue
+        seen.add(path)
+        if len(contents) >= _IMAGE_MAX_COUNT:
+            break
+        mime = _IMAGE_MIME[os.path.splitext(path)[1].lower()]
+        try:
+            with open(path, "rb") as f:
+                data = base64.b64encode(f.read()).decode("ascii")
+        except OSError as exc:
+            logger.warning(f"Failed to read image {path} for inline attach: {exc}")
+            continue
+        contents.append(ImageContent(type="image", data=data, mimeType=mime))
+    return contents
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -316,6 +376,43 @@ TOOLS: list[Tool] = [
             "type": "object",
             "properties": {},
             "required": [],
+        },
+    ),
+    Tool(
+        name="blender_material_add_surface_effect",
+        description=(
+            "Insert a Surface Effects node group into a material's shader "
+            "graph. Wraps the Surface Effects addon (Studio156) to add one "
+            "of 7 procedural effects (Dirt in Crevices, Dust, Edge Wear, "
+            "Grime Streaks, Rust, Scratches, Wetness) stacked between the "
+            "material's upstream inputs and its Principled BSDF. Multiple "
+            "calls stack — each new effect inserts immediately before the "
+            "BSDF, creating a daisy-chain. Requires the Surface Effects "
+            "addon to be installed and enabled. Edge Wear uses a Bevel "
+            "node and renders correctly only in Cycles."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "material_name": {
+                    "type": "string",
+                    "description": "Name of the material to add the effect to. Must have a Principled BSDF and Material Output node.",
+                },
+                "effect_type": {
+                    "type": "string",
+                    "enum": [
+                        "Dirt in Crevices",
+                        "Dust",
+                        "Edge Wear",
+                        "Grime Streaks",
+                        "Rust",
+                        "Scratches",
+                        "Wetness",
+                    ],
+                    "description": "Which effect to add. Case-insensitive; canonical names listed.",
+                },
+            },
+            "required": ["material_name", "effect_type"],
         },
     ),
     # Modifier Tools
@@ -2471,7 +2568,7 @@ TOOLS: list[Tool] = [
     # ==================== Selection & Query Tools ====================
     Tool(
         name="blender_mesh_select",
-        description="Multi-criteria mesh selection engine. Select vertices, edges, or faces by index, position range, normal direction, material, edge angle, or face area. Supports grow/shrink and linked selection. Returns selected indices for piping to subsequent edit operations.",
+        description="Multi-criteria mesh selection engine. Select vertices, edges, or faces by index, position range, normal direction, material, edge angle, or face area. Criteria are combined with AND — the returned selection matches every specified filter. Supports grow/shrink and linked selection. Returns selected indices for piping to subsequent edit operations.",
         inputSchema={
             "type": "object",
             "properties": {
@@ -5672,7 +5769,7 @@ def create_server(host: str, port: int) -> Server:
         return TOOLS
 
     @server.call_tool()
-    async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
+    async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent | ImageContent]:
         """Handle tool calls by forwarding to Blender."""
         logger.info(f"Tool call: {name} with args: {arguments}")
 
@@ -5702,7 +5799,11 @@ def create_server(host: str, port: int) -> Server:
             else:
                 result_text = str(result)
 
-            return [TextContent(type="text", text=result_text)]
+            contents: list[TextContent | ImageContent] = [
+                TextContent(type="text", text=result_text)
+            ]
+            contents.extend(_build_image_contents(result))
+            return contents
 
         except ConnectionRefusedError:
             return [TextContent(
@@ -5730,18 +5831,26 @@ async def run_server(host: str, port: int):
 
 
 def main():
-    """Main entry point."""
+    """Main entry point.
+
+    Connection target priority: explicit CLI args > env vars > defaults.
+    Env vars (MCP_BLENDER_HOST, MCP_BLENDER_PORT) act as the argparse
+    default so an .mcp.json `env:` block or a parent process's env
+    propagates through to the Blender addon connection. Workshop-mcp's
+    bucket-routed setup spawns one mcp-blender child per bucket with
+    its own MCP_BLENDER_PORT in env (e.g., 9876 internal, 9886 external).
+    """
     parser = argparse.ArgumentParser(description="MCP server for Blender")
     parser.add_argument(
         "--host",
-        default="127.0.0.1",
-        help="Blender addon host (default: 127.0.0.1)",
+        default=os.environ.get("MCP_BLENDER_HOST", "127.0.0.1"),
+        help="Blender addon host (default: 127.0.0.1; override via MCP_BLENDER_HOST env)",
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=9876,
-        help="Blender addon port (default: 9876)",
+        default=int(os.environ.get("MCP_BLENDER_PORT", "9876")),
+        help="Blender addon port (default: 9876; override via MCP_BLENDER_PORT env)",
     )
     args = parser.parse_args()
 

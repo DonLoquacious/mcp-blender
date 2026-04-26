@@ -194,6 +194,10 @@ def validate_filepath(value: Any, name: str, must_exist: bool = False) -> str:
     if not value.strip():
         raise ValidationError(f"Parameter '{name}' cannot be empty")
 
+    # Expand ~ so agents can pass "~/Desktop/foo.png" without the handler
+    # silently writing "~/Desktop/foo.png" literally relative to CWD.
+    value = os.path.expanduser(value)
+
     if must_exist and not os.path.exists(value):
         raise ValidationError(f"File not found: {value}")
 
